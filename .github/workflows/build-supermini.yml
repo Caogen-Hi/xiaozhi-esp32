@@ -192,3 +192,5 @@ jobs:
 # trigger: ir baseline build
 
 # trigger: ir polarity build
+
+# build rev 17: IR absent-timer fix, touch boot-guard, mic stereo rx probe

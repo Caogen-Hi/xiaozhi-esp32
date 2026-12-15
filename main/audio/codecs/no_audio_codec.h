@@ -10,6 +10,7 @@
 class NoAudioCodec : public AudioCodec {
 protected:
     std::mutex data_if_mutex_;
+    bool rx_stereo_ = false;   // Duplex 模式：RX 按 双声道 32bit 读取，Read() 里再挑有效声道
 
     virtual int Write(const int16_t* data, int samples) override;
     virtual int Read(int16_t* dest, int samples) override;

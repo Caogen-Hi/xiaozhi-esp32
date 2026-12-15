@@ -3,6 +3,7 @@
 #include <esp_log.h>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #define TAG "NoAudioCodec"
@@ -71,8 +72,17 @@ NoAudioCodecDuplex::NoAudioCodecDuplex(int input_sample_rate, int output_sample_
         }
     };
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle_, &std_cfg));
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &std_cfg));
-    ESP_LOGI(TAG, "Duplex channels created");
+    // [mic 诊断] RX 改成 双声道取数：INMP441 的 L/R 脚决定它在左槽还是右槽送数据，
+    // 原来的 mono-left 如果 INMP441 实际在右声道，读到的就全是 0。双声道读回来在 Read() 里挑有效声道。
+    {
+        i2s_std_config_t rx_cfg = std_cfg;
+        rx_cfg.clk_cfg.sample_rate_hz = (uint32_t)input_sample_rate_;
+        rx_cfg.slot_cfg.slot_mode = I2S_SLOT_MODE_STEREO;
+        rx_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
+        ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &rx_cfg));
+        rx_stereo_ = true;
+    }
+    ESP_LOGI(TAG, "Duplex channels created (rx stereo)");
 }
 
 
@@ -241,6 +251,46 @@ int NoAudioCodec::Write(const int16_t* data, int samples) {
 int NoAudioCodec::Read(int16_t* dest, int samples) {
     size_t bytes_read;
     constexpr uint32_t kReadTimeoutMs = 200;
+
+    if (rx_stereo_) {
+        // [mic 诊断] 双声道读取：buffer 里是 L,R,L,R... 每个 32bit
+        std::vector<int32_t> buf(samples * 2);
+        if (i2s_channel_read(rx_handle_, buf.data(), samples * 2 * sizeof(int32_t), &bytes_read, kReadTimeoutMs) != ESP_OK) {
+            return 0;
+        }
+        int frames = (int)(bytes_read / (2 * sizeof(int32_t)));
+        if (frames <= 0) {
+            return 0;
+        }
+        // 每 ~1 秒比较一次左右声道能量，谁有信号用谁（INMP441 挂在左槽还是右槽都能工作）
+        static uint32_t calls = 0;
+        static int use_right = 0;
+        static int64_t acc_l = 0, acc_r = 0;
+        static int64_t cnt = 0;
+        static int dbg_idx = 0;
+        for (int i = 0; i < frames; i++) {
+            acc_l += std::abs(buf[2 * i]);
+            acc_r += std::abs(buf[2 * i + 1]);
+        }
+        cnt += frames;
+        // 拉长到 0.5s 的日志周期，独立于音频包大小
+        if (++calls % 50 == 1) {
+            double ml = cnt ? (double)acc_l / cnt : 0.0;
+            double mr = cnt ? (double)acc_r / cnt : 0.0;
+            if (mr > ml * 2 && mr > 4096) use_right = 1;
+            else if (ml > mr * 2 && ml > 4096) use_right = 0;
+            ESP_LOGW("MicRaw", "stereo n=%d L=%08x R=%08x meanL=%.0f meanR=%.0f -> use %s",
+                     frames, (unsigned)buf[0], (unsigned)buf[1], ml, mr, use_right ? "R" : "L");
+            acc_l = acc_r = 0;
+            cnt = 0;
+            dbg_idx++;
+        }
+        for (int i = 0; i < frames; i++) {
+            int32_t value = buf[2 * i + use_right] >> 12;
+            dest[i] = (value > INT16_MAX) ? INT16_MAX : (value < -INT16_MAX) ? -INT16_MAX : (int16_t)value;
+        }
+        return frames;
+    }
 
     std::vector<int32_t> bit32_buffer(samples);
     if (i2s_channel_read(rx_handle_, bit32_buffer.data(), samples * sizeof(int32_t), &bytes_read, kReadTimeoutMs) != ESP_OK) {

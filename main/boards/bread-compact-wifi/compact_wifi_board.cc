@@ -257,6 +257,11 @@ private:
             const int REARM_MS = 200;
             int high_ms = 0, low_ms = 0;
             bool long_fired = false;
+            // TTP223 上电自校准期间会输出约 0.8s 高电平，开机 1.5 秒内的读数直接丢弃
+            const TickType_t touch_ready_at = xTaskGetTickCount() + pdMS_TO_TICKS(1500);
+            while (xTaskGetTickCount() < touch_ready_at) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
             while (true) {
                 int g = gpio_get_level(GPIO_NUM_2);
                 if (g) {
@@ -300,7 +305,7 @@ private:
             const TickType_t t_start = xTaskGetTickCount();
             int base_l = -1, base_r = -1;
             int last = 0;
-            int present_ms = 0, absent_ms = 1000;
+            int present_ms = 0, absent_ms = 1000, listen_absent_ms = 0;
             bool wake_armed = true;
             TickType_t last_diag = 0;
             while (true) {
@@ -344,18 +349,10 @@ private:
                     last = 0;
                 }
 
-                if (!present && warmed_up) {
-                    // 听着听着人走了（红外保持无遮挡 8 秒）-> 关掉会话回待命，避免一直挂在"聆听中"
-                    if (absent_ms >= 8000 &&
-                        Application::GetInstance().GetDeviceState() == kDeviceStateListening) {
-                        ESP_LOGW(TAG, "IR 无人 8 秒 -> 退出聆听回待命");
-                        Application::GetInstance().ToggleChatState();
-                        absent_ms = 0;
-                    }
-                }
                 if (present && warmed_up) {
-                    absent_ms = 0;
                     present_ms += 80;
+                    absent_ms = 0;
+                    listen_absent_ms = 0;
                     if (present_ms >= 400 && wake_armed) {
                         auto& app = Application::GetInstance();
                         if (app.GetDeviceState() == kDeviceStateIdle) {
@@ -367,9 +364,23 @@ private:
                     }
                 } else {
                     present_ms = 0;
-                    absent_ms += 80;
-                    if (absent_ms >= 1000) {
-                        wake_armed = true;
+                    if (warmed_up) {
+                        absent_ms += 80;
+                        if (absent_ms >= 1000) {
+                            wake_armed = true;
+                        }
+                        // 听着听着人走了（无遮挡持续 8 秒）-> 关会话回待命
+                        // 只在"聆听中"累计这 8 秒；待命/说话/连接阶段清零，避免手动触摸进聆听后立刻被踢回待命
+                        if (Application::GetInstance().GetDeviceState() == kDeviceStateListening) {
+                            listen_absent_ms += 80;
+                            if (listen_absent_ms >= 8000) {
+                                ESP_LOGW(TAG, "IR 无人 8 秒 -> 退出聆听回待命");
+                                Application::GetInstance().ToggleChatState();
+                                listen_absent_ms = 0;
+                            }
+                        } else {
+                            listen_absent_ms = 0;
+                        }
                     }
                 }
                 vTaskDelay(pdMS_TO_TICKS(80));
