@@ -356,6 +356,31 @@ jobs:
                   }, "ir_task", 2048, nullptr, 1, nullptr);''',
               "board servo+IR task")
 
+          # 3e) 触摸：按住说话(按下开/松开停) -> 单击切换(摸一下听,再摸一下打断)
+          #     旧写法把触摸线上的任何抖动都直接送进状态机: 8 秒能乱跳 30 多次,
+          #     导致"聆听刚开就被关"(麦克风收不到话) 和 "回答刚播 40ms 就被 Abort"(有字无声)
+          must_replace(board,
+              '''        touch_button_.OnPressDown([this]() {
+                      Application::GetInstance().StartListening();
+                  });
+                  touch_button_.OnPressUp([this]() {
+                      Application::GetInstance().StopListening();
+                  });''',
+              '''        // 触摸：单击切换 —— 待命→开始聆听(说完自动答)；说话中→打断；聆听中→停止
+                  // 800ms 冷却：触摸信号抖动时短时间内的重复触发只认一次
+                  touch_button_.OnClick([this]() {
+                      static TickType_t last_click = 0;
+                      TickType_t now = xTaskGetTickCount();
+                      if (last_click != 0 && (now - last_click) < pdMS_TO_TICKS(800)) {
+                          return;
+                      }
+                      last_click = now;
+                      Application::GetInstance().ToggleChatState();
+                  });''',
+              "board touch single click toggle")
+
+
+
           # ---------- 4) application.cc ----------
           app = "main/application.cc"
 
@@ -433,4 +458,3 @@ jobs:
             build/merged-binary.bin
             sdkconfig
           if-no-files-found: warn
-
