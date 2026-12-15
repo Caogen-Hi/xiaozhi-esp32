@@ -136,6 +136,16 @@ jobs:
               void write(gpio_num_t pin, int angle);
           };
 
+          // 全局桥接函数声明（实现在 servo_controller.cc）：
+          // board 建实例后注册，红外任务与 application 情绪回调通过这组函数调用。
+          void SetGlobalServo(ServoController* s);
+          void Srv_Nod();
+          void Srv_Shake();
+          void Srv_TurnAside();
+          void Srv_LookLeft();
+          void Srv_LookRight();
+          void Srv_Center();
+
           #endif // SERVO_CONTROLLER_H
           SERVO_H_EOF
           cat > main/boards/bread-compact-wifi/servo_controller.cc <<'SERVO_CC_EOF'
