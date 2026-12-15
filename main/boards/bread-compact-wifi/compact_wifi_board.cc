@@ -10,16 +10,37 @@
 #include "led/single_led.h"
 #include "assets/lang_config.h"
 
+// 赛博太白 DeskEmoji 原版控制器（emoji_controller / emotion_response_controller / servo_controller）
+#include "emoji_controller.h"
+#include "emotion_response_controller.h"
+#include "servo_controller.h"
+
 #include <esp_log.h>
 #include <driver/i2c_master.h>
+#include <driver/gpio.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <string.h>
+#include <stdlib.h>
+#include <string>
 
 #ifdef SH1106
 #include <esp_lcd_panel_sh1106.h>
 #endif
 
 #define TAG "CompactWifiBoard"
+
+// 红外避障模块（左右各一个，遮挡=低电平）
+#define IR_LEFT_GPIO    GPIO_NUM_5
+#define IR_RIGHT_GPIO   GPIO_NUM_4
+#define IR_ACTIVE_LEVEL 0
+
+// 全局桥接指针：application.cc 的回复文字/情绪回调、红外任务都通过它们调用
+static ServoController* g_servo = nullptr;
+static EmojiController* g_emoji = nullptr;
+static EmotionResponseController* g_emotion = nullptr;
 
 class CompactWifiBoard : public WifiBoard {
 private:
@@ -31,6 +52,14 @@ private:
     Button touch_button_;
     Button volume_up_button_;
     Button volume_down_button_;
+
+    // 太白原版表情/舵机/情感响应控制器
+    ServoController* servo_controller_ = nullptr;
+    EmojiController* emoji_controller_ = nullptr;
+    EmotionResponseController* emotion_controller_ = nullptr;
+
+    bool is_emoji_mode_ = false;
+    lv_obj_t* chat_screen_ = nullptr;
 
     void InitializeDisplayI2c() {
         i2c_master_bus_config_t bus_config = {
@@ -49,7 +78,7 @@ private:
     }
 
     void InitializeSsd1306Display() {
-        // SSD1306 config
+        // SSD1306 / SH1106 config
         esp_lcd_panel_io_i2c_config_t io_config = {
             .dev_addr = 0x3C,
             .scl_speed_hz = 400 * 1000,
@@ -67,7 +96,7 @@ private:
 
         ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(display_i2c_bus_, &io_config, &panel_io_));
 
-        ESP_LOGI(TAG, "Install SSD1306 driver");
+        ESP_LOGI(TAG, "Install OLED driver");
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = GPIO_NUM_NC;
         panel_config.bits_per_pixel = 1;
@@ -82,7 +111,7 @@ private:
 #else
         ESP_ERROR_CHECK(esp_lcd_new_panel_ssd1306(panel_io_, &panel_config, &panel_));
 #endif
-        ESP_LOGI(TAG, "SSD1306 driver installed");
+        ESP_LOGI(TAG, "OLED driver installed");
 
         // Reset the display
         ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_));
@@ -100,6 +129,51 @@ private:
         display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
     }
 
+    // 长按 BOOT：在 对话模式 <-> 表情模式(大眼睛) 之间切换 —— 与太白原版一致
+    void ToggleEmojiMode() {
+        if (!emoji_controller_ || !display_) {
+            return;
+        }
+        is_emoji_mode_ = !is_emoji_mode_;
+        if (is_emoji_mode_) {
+            {
+                DisplayLockGuard lock(display_);
+                if (chat_screen_ == nullptr) {
+                    chat_screen_ = lv_screen_active();
+                }
+                lv_obj_t* emoji_screen = emoji_controller_->GetEmojiScreen();
+                if (emoji_screen == nullptr) {
+                    emoji_screen = emoji_controller_->CreateEmojiScreen();
+                }
+                if (emoji_screen != nullptr) {
+                    lv_screen_load(emoji_screen);
+                }
+            }
+            emoji_controller_->SetRandomAnimationEnabled(true);
+            emoji_controller_->StartBlinkTimer();
+            emoji_controller_->EyeCenter();
+            if (servo_controller_) {
+                servo_controller_->HeadCenter();
+            }
+            ESP_LOGI(TAG, "进入表情模式");
+        } else {
+            emoji_controller_->SetRandomAnimationEnabled(false);
+            emoji_controller_->StopBlinkTimer();
+            emoji_controller_->ClearAnimationQueue();
+            {
+                DisplayLockGuard lock(display_);
+                if (chat_screen_ != nullptr) {
+                    lv_screen_load(chat_screen_);
+                }
+                emoji_controller_->CleanupEmojiScreen();
+            }
+            if (servo_controller_) {
+                servo_controller_->HeadCenter();
+            }
+            ESP_LOGI(TAG, "回到对话模式");
+        }
+    }
+
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
@@ -109,11 +183,20 @@ private:
             }
             app.ToggleChatState();
         });
-        touch_button_.OnPressDown([this]() {
-            Application::GetInstance().StartListening();
+        boot_button_.OnLongPress([this]() {
+            ToggleEmojiMode();
         });
-        touch_button_.OnPressUp([this]() {
-            Application::GetInstance().StopListening();
+
+        // 触摸：单击切换 —— 待命→开始聆听(说完自动答)；说话中→打断；聆听中→停止
+        // 800ms 冷却：触摸信号抖动时短时间内的重复触发只认一次
+        touch_button_.OnClick([this]() {
+            static TickType_t last_click = 0;
+            TickType_t now = xTaskGetTickCount();
+            if (last_click != 0 && (now - last_click) < pdMS_TO_TICKS(800)) {
+                return;
+            }
+            last_click = now;
+            Application::GetInstance().ToggleChatState();
         });
 
         volume_up_button_.OnClick([this]() {
@@ -152,16 +235,58 @@ private:
         static LampController lamp(LAMP_GPIO);
     }
 
+    void StartIrTask() {
+        xTaskCreate([](void*) {
+            int last = 0;
+            while (true) {
+                if (g_servo) {
+                    bool left = (gpio_get_level(IR_LEFT_GPIO) == IR_ACTIVE_LEVEL);
+                    bool right = (gpio_get_level(IR_RIGHT_GPIO) == IR_ACTIVE_LEVEL);
+                    int cur = left ? 1 : (right ? 2 : 0);
+                    if (cur != last) {
+                        if (cur == 1) {
+                            g_servo->SetServoAngle(0, SERVO_MIN_X + 10);   // 看左边
+                        } else if (cur == 2) {
+                            g_servo->SetServoAngle(0, SERVO_MAX_X - 10);   // 看右边
+                        } else {
+                            g_servo->SetServoAngle(0, SERVO_CENTER_X);     // 回中
+                        }
+                        last = cur;
+                    }
+                }
+                vTaskDelay(pdMS_TO_TICKS(80));
+            }
+        }, "ir_task", 2048, nullptr, 1, nullptr);
+    }
+
 public:
     CompactWifiBoard() :
         boot_button_(BOOT_BUTTON_GPIO),
-        touch_button_(TOUCH_BUTTON_GPIO),
+        touch_button_(TOUCH_BUTTON_GPIO, true),
         volume_up_button_(VOLUME_UP_BUTTON_GPIO),
         volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
         InitializeDisplayI2c();
         InitializeSsd1306Display();
+
+        // ---- 太白原版控制器：舵机 → 表情 → 情感响应 ----
+        servo_controller_ = new ServoController();
+        servo_controller_->Initialize();
+
+        emoji_controller_ = new EmojiController(display_);
+        emoji_controller_->Initialize();
+        emoji_controller_->SetServoController(servo_controller_);
+        emoji_controller_->SetRandomAnimationEnabled(false);  // 只在表情模式下跑随机动画
+
+        emotion_controller_ = new EmotionResponseController(emoji_controller_, servo_controller_, GetAudioCodec());
+        emotion_controller_->Initialize();
+
+        g_servo = servo_controller_;
+        g_emoji = emoji_controller_;
+        g_emotion = emotion_controller_;
+
         InitializeButtons();
         InitializeTools();
+        StartIrTask();
     }
 
     virtual Led* GetLed() override {
@@ -184,5 +309,88 @@ public:
         return display_;
     }
 };
+
+// ======== 与 application.cc 之间的桥接函数 ========
+
+// 框架情绪名 -> 太白表情库里的动作名（照抄作者 EmojiDisplay::SetEmotion 的映射）
+static const char* MapEmotionName(const char* emotion) {
+    if (!emotion) return "neutral";
+    std::string e(emotion);
+    if (e == "happy") return "happy";
+    if (e == "laughing") return "laughing";
+    if (e == "funny") return "funny";
+    if (e == "sad") return "sad";
+    if (e == "crying") return "cry";
+    if (e == "angry") return "anger";
+    if (e == "surprised") return "surprise";
+    if (e == "shocked") return "shocked";
+    if (e == "confused") return "confused";
+    if (e == "thinking") return "thinking";
+    if (e == "embarrassed") return "awkward";
+    if (e == "sleepy") return "sleep";
+    if (e == "winking") return "blink";
+    if (e == "cool") return "cool";
+    if (e == "confident") return "confident";
+    if (e == "relaxed") return "relaxed";
+    if (e == "loving") return "loving";
+    if (e == "kissy") return "kissy";
+    if (e == "delicious") return "delicious";
+    if (e == "silly") return "silly";
+    if (e == "neutral") return "neutral";
+    return "neutral";
+}
+
+// AI 的一句话（sentence_start）：后台任务里做文本情感分析 -> 表情 + 舵机动作
+void Emo_OnAssistantText(const char* text) {
+    if (!text || text[0] == '\0' || !g_emotion) {
+        return;
+    }
+    char* copy = strdup(text);
+    if (!copy) return;
+    xTaskCreate([](void* arg) {
+        char* msg = static_cast<char*>(arg);
+        if (g_emotion && msg) {
+            g_emotion->ProcessAIResponse(msg);
+        }
+        if (msg) free(msg);
+        vTaskDelete(nullptr);
+    }, "emo_ai", 8192, copy, 2, nullptr);
+}
+
+// 用户说的话（stt）：支持“向左看/开心/音量调到 60”这类语音命令
+void Emo_OnUserText(const char* text) {
+    if (!text || text[0] == '\0' || !g_emotion) {
+        return;
+    }
+    char* copy = strdup(text);
+    if (!copy) return;
+    xTaskCreate([](void* arg) {
+        char* msg = static_cast<char*>(arg);
+        if (g_emotion && msg) {
+            if (!g_emotion->ProcessEmotionCommand(msg)) {
+                g_emotion->ProcessVolumeCommand(msg);
+            }
+        }
+        if (msg) free(msg);
+        vTaskDelete(nullptr);
+    }, "emo_user", 4096, copy, 2, nullptr);
+}
+
+// 云端 llm emotion 字段：触发对应的表情/头部动作
+void Emo_OnEmotion(const char* emotion) {
+    if (!emotion || !g_emotion) {
+        return;
+    }
+    char* copy = strdup(MapEmotionName(emotion));
+    if (!copy) return;
+    xTaskCreate([](void* arg) {
+        char* name = static_cast<char*>(arg);
+        if (g_emotion && name) {
+            g_emotion->TriggerEmotion(name);
+        }
+        if (name) free(name);
+        vTaskDelete(nullptr);
+    }, "emo_emo", 4096, copy, 2, nullptr);
+}
 
 DECLARE_BOARD(CompactWifiBoard);

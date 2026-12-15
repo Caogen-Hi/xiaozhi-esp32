@@ -1,4 +1,9 @@
 #include "application.h"
+
+// 赛博太白 DeskEmoji 表情/舵机响应桥接（实现在板型文件 compact_wifi_board.cc）
+extern void Emo_OnAssistantText(const char* text);
+extern void Emo_OnUserText(const char* text);
+extern void Emo_OnEmotion(const char* emotion);
 #include "assets.h"
 #include "assets/lang_config.h"
 #include "audio_codec.h"
@@ -684,6 +689,7 @@ void Application::InitializeProtocol() {
                         glyphs.clear();
                     }
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
+                    Emo_OnAssistantText(text->valuestring);
                     Schedule([display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
                         display->AddTextGlyphs(glyphs, bpp);
@@ -700,6 +706,7 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
+                Emo_OnUserText(text->valuestring);
                 Schedule([display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
                     display->AddTextGlyphs(glyphs, bpp);
@@ -711,6 +718,7 @@ void Application::InitializeProtocol() {
             if (cJSON_IsString(emotion)) {
                 Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
                     display->SetEmotion(emotion_str.c_str());
+                    Emo_OnEmotion(emotion_str.c_str());
                 });
             }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
