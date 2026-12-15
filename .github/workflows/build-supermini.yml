@@ -180,3 +180,5 @@ jobs:
 # trigger: touch filter build
 
 # trigger: mic diag build
+
+# trigger: raw mic dump build
