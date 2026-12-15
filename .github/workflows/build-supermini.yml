@@ -190,3 +190,5 @@ jobs:
 # trigger: ir warmup build
 
 # trigger: ir baseline build
+
+# trigger: ir polarity build
