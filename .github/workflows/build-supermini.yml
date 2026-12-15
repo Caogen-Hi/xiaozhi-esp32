@@ -184,3 +184,5 @@ jobs:
 # trigger: raw mic dump build
 
 # trigger: ir listen + touch emoji build
+
+# trigger: ir input init build
