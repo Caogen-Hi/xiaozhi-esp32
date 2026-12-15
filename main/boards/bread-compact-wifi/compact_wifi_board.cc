@@ -289,36 +289,47 @@ private:
         }, "touch_filter", 6144, this, 5, nullptr);
     }
 
-    // 红外避障（GP5 左 / GP4 右，遮挡=低电平）：
-    //   1. 待命(idle)时任意一个红外持续检测到人 >= 240ms -> 自动开始聆听（说完自动答）
-    //   2. 没人时保持待命；人离开 1 秒后才允许下一次唤醒
-    //   3. 大眼睛表情模式下照原版逻辑：左/右遮挡 -> 头转过去看
+    // 红外避障（GP5 左 / GP4 右）
+    //   上电后先等 3 秒（模块自检期间电平不稳），然后记录两个探头"静息电平"作为基线；
+    //   之后哪个探头电平偏离基线（一般是 1->0，即检测到遮挡）持续 400ms，且设备处于待命，
+    //   就自动进入聆听。人离开 1 秒后才允许下一次唤醒。
+    //   大眼睛表情模式下保留原版转头功能。
     void StartIrTask() {
         xTaskCreate([](void* arg) {
             CompactWifiBoard* self = static_cast<CompactWifiBoard*>(arg);
-            // 红外模块上电瞬间输出会短暂拉低（自检），必须等它稳定后再允许唤醒，
-            // 否则一开机就被当成"有人"，一进去就一直聆听。
             const TickType_t t_start = xTaskGetTickCount();
+            int base_l = -1, base_r = -1;
             int last = 0;
             int present_ms = 0, absent_ms = 1000;
             bool wake_armed = true;
+            TickType_t last_diag = 0;
             while (true) {
-                bool left = (gpio_get_level(IR_LEFT_GPIO) == IR_ACTIVE_LEVEL);
-                bool right = (gpio_get_level(IR_RIGHT_GPIO) == IR_ACTIVE_LEVEL);
-                bool present = left || right;
-                {
-                    static int last_log_l = -1, last_log_r = -1;
-                    static TickType_t last_log_tick = 0;
-                    if (((int)left != last_log_l || (int)right != last_log_r) &&
-                        (xTaskGetTickCount() - last_log_tick) > pdMS_TO_TICKS(300)) {
-                        ESP_LOGW(TAG, "IR raw: left=%d right=%d (0=detect)", (int)left, (int)right);
-                        last_log_l = left; last_log_r = right;
-                        last_log_tick = xTaskGetTickCount();
+                int raw_l = gpio_get_level(IR_LEFT_GPIO);
+                int raw_r = gpio_get_level(IR_RIGHT_GPIO);
+                bool warmed_up = (xTaskGetTickCount() - t_start) > pdMS_TO_TICKS(3000);
+
+                if (warmed_up && base_l < 0) {
+                    base_l = raw_l;
+                    base_r = raw_r;
+                    ESP_LOGW(TAG, "IR baseline: L=%d R=%d", base_l, base_r);
+                }
+
+                if (warmed_up && base_l >= 0) {
+                    // 每 2 秒打印一次原始电平，便于确认"静息/遮挡"分别是多少
+                    if ((xTaskGetTickCount() - last_diag) >= pdMS_TO_TICKS(2000)) {
+                        last_diag = xTaskGetTickCount();
+                        ESP_LOGI(TAG, "IR pin: L=%d R=%d (base %d/%d)", raw_l, raw_r, base_l, base_r);
                     }
                 }
 
+                bool left = (base_l >= 0) ? (raw_l != base_l) : false;
+                bool right = (base_r >= 0) ? (raw_r != base_r) : false;
+                bool present = left || right;
+
                 if (self->is_emoji_mode_ && g_servo) {
-                    int cur = left ? 1 : (right ? 2 : 0);
+                    bool obs_l = (raw_l == IR_ACTIVE_LEVEL);
+                    bool obs_r = (raw_r == IR_ACTIVE_LEVEL);
+                    int cur = obs_l ? 1 : (obs_r ? 2 : 0);
                     if (cur != last) {
                         if (cur == 1) {
                             g_servo->SetServoAngle(0, SERVO_MIN_X + 10);
@@ -333,15 +344,15 @@ private:
                     last = 0;
                 }
 
-                if (present) {
+                if (present && warmed_up) {
                     absent_ms = 0;
                     present_ms += 80;
-                    bool warmed_up = (xTaskGetTickCount() - t_start) > pdMS_TO_TICKS(3000);
-                    if (present_ms >= 400 && wake_armed && warmed_up) {
+                    if (present_ms >= 400 && wake_armed) {
                         auto& app = Application::GetInstance();
                         if (app.GetDeviceState() == kDeviceStateIdle) {
                             wake_armed = false;
-                            ESP_LOGW(TAG, "IR 检测到人(左=%d 右=%d) -> 自动聆听", (int)left, (int)right);
+                            ESP_LOGW(TAG, "IR 检测到人(左=%d 右=%d, raw %d/%d) -> 自动聆听",
+                                     (int)left, (int)right, raw_l, raw_r);
                             app.ToggleChatState();
                         }
                     }
