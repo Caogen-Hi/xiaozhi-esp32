@@ -129,7 +129,7 @@ private:
         display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
     }
 
-    // 长按 BOOT：在 对话模式 <-> 表情模式(大眼睛) 之间切换 —— 与太白原版一致
+    // 在 对话界面 <-> 大眼睛表情屏 之间切换（触摸短按触发；长按 BOOT 为备用入口）
     void ToggleEmojiMode() {
         if (!emoji_controller_ || !display_) {
             return;
@@ -184,14 +184,13 @@ private:
             ESP_LOGW(TAG, "BTN_BOOT click -> ToggleChatState");
             app.ToggleChatState();
         });
+        // 长按 BOOT 保留为表情模式备用手动入口（主入口已改为触摸短按）
         boot_button_.OnLongPress([this]() {
             ToggleEmojiMode();
         });
 
-        // 触摸（TTP223, GP2 高有效）：改用自己轮询 + 强滤波。
-        // 原因：这条线上的噪声毛刺只有 50~450ms，而真触摸会稳定保持高电平 ≥1s。
-        // 所以要求：连续稳定 HIGH >= 500ms 才算一次有效“摸”，触发后要松开（LOW 稳定 200ms）才能再摸。
-        // 见 StartTouchTask()。这里不再给 touch_button_ 注册 OnClick。
+        // 触摸（TTP223, GP2 高有效）走 StartTouchTask() 自己轮询滤波：
+        //   短按 0.5~1.2 秒松开 -> 切大眼睛表情屏；按住 >=1.2 秒 -> 手动聆听/打断
 
 
         volume_up_button_.OnClick([this]() {
@@ -230,63 +229,103 @@ private:
         static LampController lamp(LAMP_GPIO);
     }
 
-    // 抗干扰触摸检测：每 10ms 采一次 GP2，连续 HIGH >= 500ms 才算一次有效触摸；
-    // 触发后必须松开（LOW 稳定 200ms）才重新武装。50~450ms 的噪声毛刺会被全部过滤。
+    // 抗干扰触摸检测：每 10ms 采一次 GP2
+    //   噪声毛刺 50~450ms          -> 忽略
+    //   短按 500~1200ms 后松开      -> 切换 对话界面 <-> 大眼睛表情屏
+    //   按住 >=1200ms               -> 手动聆听 / 说话中打断
     void StartTouchTask() {
-        xTaskCreate([](void*) {
+        xTaskCreate([](void* arg) {
+            CompactWifiBoard* self = static_cast<CompactWifiBoard*>(arg);
             const int SAMPLE_MS = 10;
-            const int HOLD_MS = 500;
+            const int SHORT_MIN_MS = 500;
+            const int LONG_MS = 1200;
             const int REARM_MS = 200;
             int high_ms = 0, low_ms = 0;
-            bool fired = false;
+            bool long_fired = false;
             while (true) {
                 int g = gpio_get_level(GPIO_NUM_2);
                 if (g) {
                     low_ms = 0;
-                    if (!fired) {
-                        high_ms += SAMPLE_MS;
-                        if (high_ms >= HOLD_MS) {
-                            fired = true;
-                            ESP_LOGW(TAG, "TOUCH valid (held %dms) -> ToggleChatState", high_ms);
+                    high_ms += SAMPLE_MS;
+                    if (high_ms >= LONG_MS && !long_fired) {
+                        long_fired = true;
+                        if (Application::GetInstance().GetDeviceState() != kDeviceStateStarting) {
+                            ESP_LOGW(TAG, "TOUCH long press (%dms) -> 手动聆听/打断", high_ms);
                             Application::GetInstance().ToggleChatState();
                         }
                     }
                 } else {
+                    if (!long_fired && high_ms >= SHORT_MIN_MS) {
+                        if (Application::GetInstance().GetDeviceState() != kDeviceStateStarting) {
+                            ESP_LOGW(TAG, "TOUCH click (%dms) -> 切换表情模式", high_ms);
+                            self->ToggleEmojiMode();
+                        }
+                    }
                     high_ms = 0;
-                    if (fired) {
+                    if (long_fired) {
                         low_ms += SAMPLE_MS;
                         if (low_ms >= REARM_MS) {
-                            fired = false;
+                            long_fired = false;
                         }
                     }
                 }
                 vTaskDelay(pdMS_TO_TICKS(SAMPLE_MS));
             }
-        }, "touch_filter", 3072, nullptr, 5, nullptr);
+        }, "touch_filter", 6144, this, 5, nullptr);
     }
 
+    // 红外避障（GP5 左 / GP4 右，遮挡=低电平）：
+    //   1. 待命(idle)时任意一个红外持续检测到人 >= 240ms -> 自动开始聆听（说完自动答）
+    //   2. 没人时保持待命；人离开 1 秒后才允许下一次唤醒
+    //   3. 大眼睛表情模式下照原版逻辑：左/右遮挡 -> 头转过去看
     void StartIrTask() {
-        xTaskCreate([](void*) {
+        xTaskCreate([](void* arg) {
+            CompactWifiBoard* self = static_cast<CompactWifiBoard*>(arg);
             int last = 0;
+            int present_ms = 0, absent_ms = 1000;
+            bool wake_armed = true;
             while (true) {
-                if (g_servo) {
-                    bool left = (gpio_get_level(IR_LEFT_GPIO) == IR_ACTIVE_LEVEL);
-                    bool right = (gpio_get_level(IR_RIGHT_GPIO) == IR_ACTIVE_LEVEL);
+                bool left = (gpio_get_level(IR_LEFT_GPIO) == IR_ACTIVE_LEVEL);
+                bool right = (gpio_get_level(IR_RIGHT_GPIO) == IR_ACTIVE_LEVEL);
+                bool present = left || right;
+
+                if (self->is_emoji_mode_ && g_servo) {
                     int cur = left ? 1 : (right ? 2 : 0);
                     if (cur != last) {
                         if (cur == 1) {
-                            g_servo->SetServoAngle(0, SERVO_MIN_X + 10);   // 看左边
+                            g_servo->SetServoAngle(0, SERVO_MIN_X + 10);
                         } else if (cur == 2) {
-                            g_servo->SetServoAngle(0, SERVO_MAX_X - 10);   // 看右边
+                            g_servo->SetServoAngle(0, SERVO_MAX_X - 10);
                         } else {
-                            g_servo->SetServoAngle(0, SERVO_CENTER_X);     // 回中
+                            g_servo->SetServoAngle(0, SERVO_CENTER_X);
                         }
                         last = cur;
+                    }
+                } else if (last != 0) {
+                    last = 0;
+                }
+
+                if (present) {
+                    absent_ms = 0;
+                    present_ms += 80;
+                    if (present_ms >= 240 && wake_armed) {
+                        auto& app = Application::GetInstance();
+                        if (app.GetDeviceState() == kDeviceStateIdle) {
+                            wake_armed = false;
+                            ESP_LOGW(TAG, "IR 检测到人(左=%d 右=%d) -> 自动聆听", (int)left, (int)right);
+                            app.ToggleChatState();
+                        }
+                    }
+                } else {
+                    present_ms = 0;
+                    absent_ms += 80;
+                    if (absent_ms >= 1000) {
+                        wake_armed = true;
                     }
                 }
                 vTaskDelay(pdMS_TO_TICKS(80));
             }
-        }, "ir_task", 2048, nullptr, 1, nullptr);
+        }, "ir_task", 3072, this, 1, nullptr);
     }
 
 public:
