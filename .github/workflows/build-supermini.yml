@@ -186,3 +186,5 @@ jobs:
 # trigger: ir listen + touch emoji build
 
 # trigger: ir input init build
+
+# trigger: ir warmup build
