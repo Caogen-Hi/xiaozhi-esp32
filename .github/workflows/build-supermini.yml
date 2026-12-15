@@ -3,6 +3,10 @@ name: Build SuperMini Firmware
 # 手动触发：仓库页面 -> Actions -> 左侧 "Build SuperMini Firmware" -> Run workflow
 on:
   workflow_dispatch:
+  # 推送本文件即自动云编译（改完补丁不用再去网页点 Run workflow）
+  push:
+    paths:
+      - '.github/workflows/build-supermini.yml'
 
 permissions:
   contents: read
