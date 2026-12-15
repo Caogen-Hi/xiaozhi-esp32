@@ -176,3 +176,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
 # trigger: diag build 2026-12-15 (touch/boot click logging)
+
+# trigger: touch filter build
