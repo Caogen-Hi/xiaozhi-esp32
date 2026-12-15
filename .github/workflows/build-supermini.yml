@@ -188,3 +188,5 @@ jobs:
 # trigger: ir input init build
 
 # trigger: ir warmup build
+
+# trigger: ir baseline build
