@@ -464,11 +464,56 @@ jobs:
           if-no-files-found: warn
 
       # 把固件挂到固定 Release（tag: supermini-latest），公开链接匿名可下，免登录拿 artifact
+      # 注意：容器里没有 gh CLI，直接用 REST API（python3 urllib）
       - name: Publish firmware to Release
         shell: bash
         run: |
-          if [ ! -f build/merged-binary.bin ]; then echo "no firmware, skip"; exit 0; fi
-          gh release view supermini-latest >/dev/null 2>&1 || gh release create supermini-latest --title "SuperMini latest firmware" --notes "auto build from ${{ github.sha }}" --prerelease
-          gh release upload supermini-latest build/merged-binary.bin --clobber
+          python3 - <<'REL_PY_EOF'
+          import json, os, pathlib, urllib.request, urllib.error
+
+          tok = os.environ.get("GH_TOKEN", "")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          api = "https://api.github.com"
+          hdr = {"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json", "User-Agent": "supermini-ci"}
+
+          def req(method, url, data=None, headers=None):
+              h = dict(hdr); h.update(headers or {})
+              r = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(r) as resp:
+                      return resp.status, resp.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+
+          f = pathlib.Path("build/merged-binary.bin")
+          if not f.exists():
+              print("no firmware, skip"); raise SystemExit(0)
+          tag = "supermini-latest"
+          st, body = req("GET", api + "/repos/" + repo + "/releases/tags/" + tag)
+          if st == 404:
+              st, body = req("POST", api + "/repos/" + repo + "/releases", json.dumps({
+                  "tag_name": tag,
+                  "name": "SuperMini latest firmware",
+                  "body": "auto build " + os.environ.get("GITHUB_SHA", ""),
+                  "prerelease": True,
+              }).encode(), {"Content-Type": "application/json"})
+              print("create release:", st)
+          if st not in (200, 201):
+              print("::error::release api " + str(st) + " " + body.decode("utf-8", "replace")[:400])
+              raise SystemExit(1)
+          rel = json.loads(body)
+          st, b2 = req("GET", api + "/repos/" + repo + "/releases/" + str(rel["id"]) + "/assets")
+          if st == 200:
+              for a in json.loads(b2):
+                  if a["name"] == f.name:
+                      print("delete old asset:", req("DELETE", api + "/repos/" + repo + "/releases/assets/" + str(a["id"]))[0])
+          data = f.read_bytes()
+          st, body = req("POST", "https://uploads.github.com/repos/" + repo + "/releases/" + str(rel["id"]) + "/assets?name=" + f.name,
+                         data, {"Content-Type": "application/octet-stream"})
+          print("upload:", st, len(data))
+          if st != 201:
+              print("::error::upload " + str(st) + " " + body.decode("utf-8", "replace")[:400])
+              raise SystemExit(1)
+          REL_PY_EOF
         env:
           GH_TOKEN: ${{ github.token }}
