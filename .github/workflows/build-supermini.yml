@@ -32,9 +32,11 @@ jobs:
           #include <driver/gpio.h>
 
           #define AUDIO_INPUT_SAMPLE_RATE  16000
-          #define AUDIO_OUTPUT_SAMPLE_RATE 24000
+          #define AUDIO_OUTPUT_SAMPLE_RATE 16000
 
           // 麦克风与功放共用 BCLK/WS，走 Duplex（不要定义 AUDIO_I2S_METHOD_SIMPLEX）
+          // Duplex 下 TX/RX 共用同一个 I2S 时钟，采样率由 output 决定；
+          // 输入/输出必须一致(16000)，否则麦克风音频变调、识别差、播放异常
           #define AUDIO_I2S_GPIO_WS    GPIO_NUM_13
           #define AUDIO_I2S_GPIO_BCLK  GPIO_NUM_12
           #define AUDIO_I2S_GPIO_DIN   GPIO_NUM_3
@@ -100,6 +102,309 @@ jobs:
           echo "----- patched config.h -----"
           head -20 main/boards/bread-compact-wifi/config.h
 
+      - name: Patch servo + IR + emotion actions
+        shell: bash
+        run: |
+          cat > main/boards/bread-compact-wifi/servo_controller.h <<'SERVO_H_EOF'
+          #ifndef SERVO_CONTROLLER_H
+          #define SERVO_CONTROLLER_H
+
+          #include <driver/gpio.h>
+          #include <driver/ledc.h>
+
+          // 双舵机控制器：yaw 左右转头，pitch 上下点头
+          // 用 LEDC PWM，50Hz，500~2500us 脉宽对应 0~180 度
+          class ServoController {
+          public:
+              ServoController(int yaw_pin, int pitch_pin);
+
+              void SetYaw(int angle);     // 0=左, 90=中, 180=右
+              void SetPitch(int angle);   // 0=下, 90=中, 180=上
+              void Center();              // 回中位
+              void Nod();                 // 点头两下（开心/认可）
+              void Shake();               // 摇头两下（否定/不认可）
+              void TurnAside();           // 生气：扭头到一侧
+              void LookLeft();            // 红外A：看左边
+              void LookRight();           // 红外B：看右边
+
+          private:
+              int yaw_pin_;
+              int pitch_pin_;
+              int yaw_angle_;
+              int pitch_angle_;
+
+              void write(gpio_num_t pin, int angle);
+          };
+
+          #endif // SERVO_CONTROLLER_H
+          SERVO_H_EOF
+          cat > main/boards/bread-compact-wifi/servo_controller.cc <<'SERVO_CC_EOF'
+          #include "servo_controller.h"
+
+          #include <esp_log.h>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+
+          #define TAG "Servo"
+
+          // 50Hz 舵机：周期 20ms。13bit 分辨率 @50Hz -> 8192 级 / 20ms = 0.4096 级/us
+          // 脉宽 500us(0deg) ~ 2500us(180deg) -> duty 约 205 ~ 1024
+          static const int DUTY_MIN = 205;   // 0 度
+          static const int DUTY_MAX = 1024;  // 180 度
+
+          ServoController::ServoController(int yaw_pin, int pitch_pin)
+              : yaw_pin_(yaw_pin), pitch_pin_(pitch_pin), yaw_angle_(90), pitch_angle_(90) {
+              ledc_timer_config_t timer = {
+                  .speed_mode = LEDC_LOW_SPEED_MODE,
+                  .duty_resolution = LEDC_TIMER_13_BIT,
+                  .timer_num = LEDC_TIMER_0,
+                  .freq_hz = 50,
+                  .clk_cfg = LEDC_AUTO_CLK,
+                  .deconfigure = false,
+              };
+              ESP_ERROR_CHECK(ledc_timer_config(&timer));
+
+              ledc_channel_config_t yaw_ch = {
+                  .gpio_num = yaw_pin_,
+                  .speed_mode = LEDC_LOW_SPEED_MODE,
+                  .channel = LEDC_CHANNEL_0,
+                  .intr_type = LEDC_INTR_DISABLE,
+                  .timer_sel = LEDC_TIMER_0,
+                  .duty = (DUTY_MIN + DUTY_MAX) / 2,
+                  .hpoint = 0,
+                  .sleep_mode = LEDC_SLEEP_MODE_NO_ALIVE_NO_PD,
+                  .flags = {.output_invert = 0},
+                  .deconfigure = false,
+              };
+              ESP_ERROR_CHECK(ledc_channel_config(&yaw_ch));
+
+              ledc_channel_config_t pitch_ch = yaw_ch;
+              pitch_ch.gpio_num = pitch_pin_;
+              pitch_ch.channel = LEDC_CHANNEL_1;
+              ESP_ERROR_CHECK(ledc_channel_config(&pitch_ch));
+
+              Center();
+              ESP_LOGI(TAG, "Servo ready: yaw=GP%d pitch=GP%d", yaw_pin_, pitch_pin_);
+          }
+
+          void ServoController::write(gpio_num_t pin, int angle) {
+              if (angle < 0) angle = 0;
+              if (angle > 180) angle = 180;
+              ledc_channel_t ch = (pin == yaw_pin_) ? LEDC_CHANNEL_0 : LEDC_CHANNEL_1;
+              int duty = DUTY_MIN + (DUTY_MAX - DUTY_MIN) * angle / 180;
+              ledc_set_duty(LEDC_LOW_SPEED_MODE, ch, duty);
+              ledc_update_duty(LEDC_LOW_SPEED_MODE, ch);
+          }
+
+          void ServoController::SetYaw(int angle) {
+              yaw_angle_ = angle;
+              write((gpio_num_t)yaw_pin_, angle);
+          }
+
+          void ServoController::SetPitch(int angle) {
+              pitch_angle_ = angle;
+              write((gpio_num_t)pitch_pin_, angle);
+          }
+
+          void ServoController::Center() {
+              SetYaw(90);
+              SetPitch(90);
+          }
+
+          void ServoController::Nod() {
+              for (int i = 0; i < 2; i++) {
+                  SetPitch(125);
+                  vTaskDelay(pdMS_TO_TICKS(180));
+                  SetPitch(70);
+                  vTaskDelay(pdMS_TO_TICKS(180));
+              }
+              SetPitch(90);
+          }
+
+          void ServoController::Shake() {
+              for (int i = 0; i < 2; i++) {
+                  SetYaw(55);
+                  vTaskDelay(pdMS_TO_TICKS(180));
+                  SetYaw(125);
+                  vTaskDelay(pdMS_TO_TICKS(180));
+              }
+              SetYaw(90);
+          }
+
+          void ServoController::TurnAside() {
+              SetYaw(145);  // 扭向右侧，背离用户
+              vTaskDelay(pdMS_TO_TICKS(1200));
+              SetYaw(90);
+          }
+
+          void ServoController::LookLeft() {
+              SetYaw(35);
+          }
+
+          void ServoController::LookRight() {
+              SetYaw(145);
+          }
+          SERVO_CC_EOF
+          cat > scripts/patch_servo.py <<'PATCH_PY_EOF'
+          #!/usr/bin/env python3
+          # 把舵机 + 红外 + 情绪联动补丁打进 SuperMini 云编译固件。
+          # 每处替换都用精确锚点 + 断言，锚点找不到/不唯一就立即失败，绝不悄悄跳过。
+          import sys, pathlib, os
+
+          # 云编译：脚本放在仓库 scripts/ 下，仓库根是它的上级目录。
+          # 本地测试：设 PATCH_ROOT=.../fork-source/tree 覆盖。
+          if os.environ.get("PATCH_ROOT"):
+              ROOT = pathlib.Path(os.environ["PATCH_ROOT"])
+          else:
+              ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+          def must_replace(path, old, new, label):
+              p = ROOT / path
+              s = p.read_text(encoding="utf-8")
+              n = s.count(old)
+              if n != 1:
+                  print(f"FAIL [{label}] anchor count={n} in {path}")
+                  sys.exit(1)
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+              print(f"OK   [{label}]")
+
+          # ---------- 1) config.h: 加舵机/红外引脚宏 ----------
+          cfg = ROOT / "main/boards/bread-compact-wifi/config.h"
+          s = cfg.read_text(encoding="utf-8")
+          anchor = "#define LAMP_GPIO GPIO_NUM_18"
+          if s.count(anchor) != 1:
+              print("FAIL [config anchor] LAMP_GPIO count=", s.count(anchor)); sys.exit(1)
+          add = anchor + """
+
+          // ---- SuperMini 外设 ----
+          #define SERVO_YAW_GPIO   GPIO_NUM_7   // 左右转头
+          #define SERVO_PITCH_GPIO GPIO_NUM_6   // 上下点头
+          #define IR_LEFT_GPIO     GPIO_NUM_5   // 红外A：左
+          #define IR_RIGHT_GPIO    GPIO_NUM_4   // 红外B：右
+          #define IR_ACTIVE_LEVEL  0            // 遮挡=低电平；反了改成 1
+          """
+          cfg.write_text(s.replace(anchor, add, 1), encoding="utf-8")
+          print("OK   [config] servo/IR pins")
+
+          # ---------- 2) servo_controller.cc 追加全局桥接函数 ----------
+          sc = ROOT / "main/boards/bread-compact-wifi/servo_controller.cc"
+          s = sc.read_text(encoding="utf-8")
+          bridge = """
+          // 全局桥接：board 里创建实例，红外任务与 application 情绪回调都通过这组函数调用。
+          static ServoController* g_servo = nullptr;
+          void SetGlobalServo(ServoController* s) { g_servo = s; }
+          void Srv_Nod()       { if (g_servo) g_servo->Nod(); }
+          void Srv_Shake()     { if (g_servo) g_servo->Shake(); }
+          void Srv_TurnAside() { if (g_servo) g_servo->TurnAside(); }
+          void Srv_LookLeft()  { if (g_servo) g_servo->LookLeft(); }
+          void Srv_LookRight() { if (g_servo) g_servo->LookRight(); }
+          void Srv_Center()    { if (g_servo) g_servo->SetYaw(90); }
+          """
+          sc.write_text(s + bridge, encoding="utf-8")
+          print("OK   [servo] global bridge")
+
+          # ---------- 3) compact_wifi_board.cc ----------
+          board = "main/boards/bread-compact-wifi/compact_wifi_board.cc"
+
+          # 3a) include
+          must_replace(board,
+              '#include "config.h"',
+              '#include "config.h"\n#include "servo_controller.h"',
+              "board include")
+
+          # 3b) include freertos（红外任务要用 xTaskCreate/vTaskDelay）
+          must_replace(board,
+              '#include <esp_log.h>',
+              '#include <esp_log.h>\n#include <freertos/FreeRTOS.h>\n#include <freertos/task.h>\n#include <driver/gpio.h>',
+              "board freertos include")
+
+          # 3c) 成员变量
+          must_replace(board,
+              '    Button volume_down_button_;',
+              '    Button volume_down_button_;\n    ServoController* servo_ = nullptr;',
+              "board member")
+
+          # 3d) 构造函数：初始化舵机 + 启动红外任务
+          must_replace(board,
+              '        InitializeButtons();\n        InitializeTools();',
+              '''        InitializeButtons();
+                  InitializeTools();
+                  servo_ = new ServoController(SERVO_YAW_GPIO, SERVO_PITCH_GPIO);
+                  SetGlobalServo(servo_);
+                  xTaskCreate([](void*) {
+                      int last = 0;
+                      while (true) {
+                          bool left = (gpio_get_level((gpio_num_t)IR_LEFT_GPIO) == IR_ACTIVE_LEVEL);
+                          bool right = (gpio_get_level((gpio_num_t)IR_RIGHT_GPIO) == IR_ACTIVE_LEVEL);
+                          int cur = left ? 1 : (right ? 2 : 0);
+                          if (cur == 1 && last != 1) Srv_LookLeft();
+                          else if (cur == 2 && last != 2) Srv_LookRight();
+                          else if (cur == 0 && last != 0) Srv_Center();
+                          last = cur;
+                          vTaskDelay(pdMS_TO_TICKS(80));
+                      }
+                  }, "ir_task", 2048, nullptr, 1, nullptr);''',
+              "board servo+IR task")
+
+          # ---------- 4) application.cc ----------
+          app = "main/application.cc"
+
+          # 4a) 全局函数声明（放在第一个 include 后）
+          must_replace(app,
+              '#include "application.h"',
+              '''#include "application.h"
+
+          // SuperMini 舵机动作（实现在板型源文件，弱耦合）
+          extern void Srv_Nod();
+          extern void Srv_Shake();
+          extern void Srv_TurnAside();''',
+              "app extern decl")
+
+          # 4b) llm 情绪回调：加舵机动作
+          must_replace(app,
+              '''                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                              display->SetEmotion(emotion_str.c_str());
+                          });''',
+              '''                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                              display->SetEmotion(emotion_str.c_str());
+                              if (emotion_str == "happy" || emotion_str == "laughing" || emotion_str == "funny") {
+                                  Srv_Nod();
+                              } else if (emotion_str == "angry" || emotion_str == "anger") {
+                                  Srv_TurnAside();
+                              }
+                          });''',
+              "app emotion->servo")
+
+          # 4c) tts sentence_start：认可/否定扫描
+          must_replace(app,
+              '''                    ESP_LOGI(TAG, "<< %s", text->valuestring);
+                              Schedule([display, message = std::string(text->valuestring),
+                                        glyphs = std::move(glyphs), bpp]() {
+                                  display->AddTextGlyphs(glyphs, bpp);
+                                  display->SetChatMessage("assistant", message.c_str());
+                              });''',
+              '''                    ESP_LOGI(TAG, "<< %s", text->valuestring);
+                              {
+                                  std::string s = text->valuestring;
+                                  bool yes = (s.find("是的") != std::string::npos || s.find("对的") != std::string::npos ||
+                                              s.find("同意") != std::string::npos || s.find("没问题") != std::string::npos);
+                                  bool no = (s.find("不对") != std::string::npos || s.find("不是") != std::string::npos ||
+                                             s.find("不行") != std::string::npos || s.find("不同意") != std::string::npos);
+                                  if (yes && !no) Srv_Nod();
+                                  else if (no && !yes) Srv_Shake();
+                              }
+                              Schedule([display, message = std::string(text->valuestring),
+                                        glyphs = std::move(glyphs), bpp]() {
+                                  display->AddTextGlyphs(glyphs, bpp);
+                                  display->SetChatMessage("assistant", message.c_str());
+                              });''',
+              "app nod/shake scan")
+
+          print("ALL PATCHES APPLIED")
+          PATCH_PY_EOF
+          python scripts/patch_servo.py
+          echo '----- servo patch applied -----'
+
       - name: Build firmware
         shell: bash
         run: |
@@ -118,3 +423,4 @@ jobs:
             build/merged-binary.bin
             sdkconfig
           if-no-files-found: warn
+
