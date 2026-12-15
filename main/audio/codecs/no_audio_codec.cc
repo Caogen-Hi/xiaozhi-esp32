@@ -248,6 +248,16 @@ int NoAudioCodec::Read(int16_t* dest, int samples) {
     }
 
     samples = bytes_read / sizeof(int32_t);
+    // [diag] 原始 32bit 采样值，每 ~2 秒打印前 6 个，判断是否为拉高/全 1
+    {
+        static uint32_t rd_calls = 0;
+        if (++rd_calls % 100 == 1) {
+            ESP_LOGW("MicRaw", "n=%d raw: %08x %08x %08x %08x %08x %08x",
+                     samples,
+                     (unsigned)bit32_buffer[0], (unsigned)bit32_buffer[1], (unsigned)bit32_buffer[2],
+                     (unsigned)bit32_buffer[3], (unsigned)bit32_buffer[4], (unsigned)bit32_buffer[5]);
+        }
+    }
     for (int i = 0; i < samples; i++) {
         int32_t value = bit32_buffer[i] >> 12;
         dest[i] = (value > INT16_MAX) ? INT16_MAX : (value < -INT16_MAX) ? -INT16_MAX : (int16_t)value;

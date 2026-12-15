@@ -228,19 +228,30 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
     // [diag] 麦克风输入电平（500ms 汇总一次，调试完可删）
     {
         int peak = 0;
+        int pos_sat = 0, neg_sat = 0, zeros = 0, mid = 0;
+        long long sum = 0;
         for (int16_t v : data) {
             int a = v < 0 ? -v : v;
             if (a > peak) peak = a;
+            if (v >= 32760) pos_sat++;
+            else if (v <= -32760) neg_sat++;
+            else if (v == 0) zeros++;
+            else mid++;
+            sum += v;
         }
         static int64_t lvl_last_us = 0;
-        static int lvl_peak = 0;
-        static uint32_t lvl_frames = 0;
+        static int lvl_peak = 0, c_pos = 0, c_neg = 0, c_zero = 0, c_mid = 0;
+        static long long c_sum = 0;
+        static uint32_t lvl_frames = 0, c_total = 0;
         if (peak > lvl_peak) lvl_peak = peak;
-        lvl_frames++;
+        lvl_frames++; c_pos += pos_sat; c_neg += neg_sat; c_zero += zeros; c_mid += mid;
+        c_sum += sum; c_total += data.size();
         int64_t now_us = esp_timer_get_time();
         if (now_us - lvl_last_us >= 500000) {
-            ESP_LOGI("MicLvl", "peak=%d frames=%u", lvl_peak, lvl_frames);
-            lvl_peak = 0;
+            ESP_LOGI("MicLvl", "peak=%d frames=%u n=%u pos=%d neg=%d zero=%d mid=%d mean=%d",
+                     lvl_peak, lvl_frames, (unsigned)c_total, c_pos, c_neg, c_zero, c_mid,
+                     c_total ? (int)(c_sum / (long long)c_total) : 0);
+            lvl_peak = 0; c_total = 0; c_pos = c_neg = c_zero = c_mid = 0; c_sum = 0;
             lvl_frames = 0;
             lvl_last_us = now_us;
         }
