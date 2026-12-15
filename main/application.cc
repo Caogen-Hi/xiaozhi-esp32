@@ -268,6 +268,15 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                {
+                    static uint32_t tx_pkts = 0;
+                    static size_t tx_bytes = 0;
+                    tx_pkts++;
+                    tx_bytes += packet->payload.size();
+                    if (tx_pkts % 25 == 0) {
+                        ESP_LOGI("MicTx", "sent_pkts=%u bytes=%u", tx_pkts, (unsigned)tx_bytes);
+                    }
+                }
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in

@@ -239,13 +239,8 @@ private:
             const int REARM_MS = 200;
             int high_ms = 0, low_ms = 0;
             bool fired = false;
-            int last_level = -1;
             while (true) {
                 int g = gpio_get_level(GPIO_NUM_2);
-                if (g != last_level) {
-                    ESP_LOGW(TAG, "TOUCH raw gp2=%d", g);
-                    last_level = g;
-                }
                 if (g) {
                     low_ms = 0;
                     if (!fired) {
