@@ -9,7 +9,7 @@ on:
       - '.github/workflows/build-supermini.yml'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -462,3 +462,13 @@ jobs:
             build/merged-binary.bin
             sdkconfig
           if-no-files-found: warn
+
+      # 把固件挂到固定 Release（tag: supermini-latest），公开链接匿名可下，免登录拿 artifact
+      - name: Publish firmware to Release
+        shell: bash
+        run: |
+          if [ ! -f build/merged-binary.bin ]; then echo "no firmware, skip"; exit 0; fi
+          gh release view supermini-latest >/dev/null 2>&1 || gh release create supermini-latest --title "SuperMini latest firmware" --notes "auto build from ${{ github.sha }}" --prerelease
+          gh release upload supermini-latest build/merged-binary.bin --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
