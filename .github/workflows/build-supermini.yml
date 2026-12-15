@@ -174,3 +174,5 @@ jobs:
           REL_PY_EOF
         env:
           GH_TOKEN: ${{ github.token }}
+
+# trigger: diag build 2026-12-15 (touch/boot click logging)
