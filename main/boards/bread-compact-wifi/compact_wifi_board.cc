@@ -174,6 +174,21 @@ private:
         }
     }
 
+    // 红外避障引脚配置：必须显式设为输入并开内部上拉，否则引脚浮空读到 0，
+    // 会被误判成"一直有人挡在前面"。
+    void InitializeIrSensors() {
+        gpio_config_t io_conf = {};
+        io_conf.pin_bit_mask = (1ULL << IR_LEFT_GPIO) | (1ULL << IR_RIGHT_GPIO);
+        io_conf.mode = GPIO_MODE_INPUT;
+        io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+        io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        io_conf.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&io_conf);
+        ESP_LOGI(TAG, "IR sensors init: left(GP%d)=%d right(GP%d)=%d",
+                 IR_LEFT_GPIO, gpio_get_level(IR_LEFT_GPIO),
+                 IR_RIGHT_GPIO, gpio_get_level(IR_RIGHT_GPIO));
+    }
+
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
@@ -288,6 +303,16 @@ private:
                 bool left = (gpio_get_level(IR_LEFT_GPIO) == IR_ACTIVE_LEVEL);
                 bool right = (gpio_get_level(IR_RIGHT_GPIO) == IR_ACTIVE_LEVEL);
                 bool present = left || right;
+                {
+                    static int last_log_l = -1, last_log_r = -1;
+                    static TickType_t last_log_tick = 0;
+                    if (((int)left != last_log_l || (int)right != last_log_r) &&
+                        (xTaskGetTickCount() - last_log_tick) > pdMS_TO_TICKS(300)) {
+                        ESP_LOGW(TAG, "IR raw: left=%d right=%d (0=detect)", (int)left, (int)right);
+                        last_log_l = left; last_log_r = right;
+                        last_log_tick = xTaskGetTickCount();
+                    }
+                }
 
                 if (self->is_emoji_mode_ && g_servo) {
                     int cur = left ? 1 : (right ? 2 : 0);
@@ -353,6 +378,7 @@ public:
         g_emoji = emoji_controller_;
         g_emotion = emotion_controller_;
 
+        InitializeIrSensors();
         InitializeButtons();
         InitializeTools();
         StartIrTask();
