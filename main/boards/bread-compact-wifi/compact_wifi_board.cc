@@ -296,6 +296,9 @@ private:
     void StartIrTask() {
         xTaskCreate([](void* arg) {
             CompactWifiBoard* self = static_cast<CompactWifiBoard*>(arg);
+            // 红外模块上电瞬间输出会短暂拉低（自检），必须等它稳定后再允许唤醒，
+            // 否则一开机就被当成"有人"，一进去就一直聆听。
+            const TickType_t t_start = xTaskGetTickCount();
             int last = 0;
             int present_ms = 0, absent_ms = 1000;
             bool wake_armed = true;
@@ -333,7 +336,8 @@ private:
                 if (present) {
                     absent_ms = 0;
                     present_ms += 80;
-                    if (present_ms >= 240 && wake_armed) {
+                    bool warmed_up = (xTaskGetTickCount() - t_start) > pdMS_TO_TICKS(3000);
+                    if (present_ms >= 400 && wake_armed && warmed_up) {
                         auto& app = Application::GetInstance();
                         if (app.GetDeviceState() == kDeviceStateIdle) {
                             wake_armed = false;
