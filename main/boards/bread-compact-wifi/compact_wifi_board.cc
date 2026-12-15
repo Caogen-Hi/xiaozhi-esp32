@@ -181,26 +181,18 @@ private:
                 EnterWifiConfigMode();
                 return;
             }
-            ESP_LOGW(TAG, "BTN_BOOT click -> ToggleChatState (gp0=%d)", gpio_get_level(BOOT_BUTTON_GPIO));
+            ESP_LOGW(TAG, "BTN_BOOT click -> ToggleChatState");
             app.ToggleChatState();
         });
         boot_button_.OnLongPress([this]() {
             ToggleEmojiMode();
         });
 
-        // 触摸：单击切换 —— 待命→开始聆听(说完自动答)；说话中→打断；聆听中→停止
-        // 800ms 冷却：触摸信号抖动时短时间内的重复触发只认一次
-        touch_button_.OnClick([this]() {
-            static TickType_t last_click = 0;
-            TickType_t now = xTaskGetTickCount();
-            if (last_click != 0 && (now - last_click) < pdMS_TO_TICKS(800)) {
-                ESP_LOGW(TAG, "BTN_TOUCH click suppressed by cooldown (gp2=%d)", gpio_get_level(TOUCH_BUTTON_GPIO));
-                return;
-            }
-            last_click = now;
-            ESP_LOGW(TAG, "BTN_TOUCH click -> ToggleChatState (gp2=%d)", gpio_get_level(TOUCH_BUTTON_GPIO));
-            Application::GetInstance().ToggleChatState();
-        });
+        // 触摸（TTP223, GP2 高有效）：改用自己轮询 + 强滤波。
+        // 原因：这条线上的噪声毛刺只有 50~450ms，而真触摸会稳定保持高电平 ≥1s。
+        // 所以要求：连续稳定 HIGH >= 500ms 才算一次有效“摸”，触发后要松开（LOW 稳定 200ms）才能再摸。
+        // 见 StartTouchTask()。这里不再给 touch_button_ 注册 OnClick。
+
 
         volume_up_button_.OnClick([this]() {
             auto codec = GetAudioCodec();
@@ -238,21 +230,44 @@ private:
         static LampController lamp(LAMP_GPIO);
     }
 
-    // 诊断用：每 50ms 采样一次触摸/BOOT 原始电平，只在变化时打日志
-    void StartTouchMonitor() {
+    // 抗干扰触摸检测：每 10ms 采一次 GP2，连续 HIGH >= 500ms 才算一次有效触摸；
+    // 触发后必须松开（LOW 稳定 200ms）才重新武装。50~450ms 的噪声毛刺会被全部过滤。
+    void StartTouchTask() {
         xTaskCreate([](void*) {
-            int last2 = -1, last0 = -1;
+            const int SAMPLE_MS = 10;
+            const int HOLD_MS = 500;
+            const int REARM_MS = 200;
+            int high_ms = 0, low_ms = 0;
+            bool fired = false;
+            int last_level = -1;
             while (true) {
-                int g2 = gpio_get_level(GPIO_NUM_2);
-                int g0 = gpio_get_level(GPIO_NUM_0);
-                if (g2 != last2 || g0 != last0) {
-                    ESP_LOGW("TouchMon", "raw gp2=%d gp0=%d", g2, g0);
-                    last2 = g2;
-                    last0 = g0;
+                int g = gpio_get_level(GPIO_NUM_2);
+                if (g != last_level) {
+                    ESP_LOGW(TAG, "TOUCH raw gp2=%d", g);
+                    last_level = g;
                 }
-                vTaskDelay(pdMS_TO_TICKS(50));
+                if (g) {
+                    low_ms = 0;
+                    if (!fired) {
+                        high_ms += SAMPLE_MS;
+                        if (high_ms >= HOLD_MS) {
+                            fired = true;
+                            ESP_LOGW(TAG, "TOUCH valid (held %dms) -> ToggleChatState", high_ms);
+                            Application::GetInstance().ToggleChatState();
+                        }
+                    }
+                } else {
+                    high_ms = 0;
+                    if (fired) {
+                        low_ms += SAMPLE_MS;
+                        if (low_ms >= REARM_MS) {
+                            fired = false;
+                        }
+                    }
+                }
+                vTaskDelay(pdMS_TO_TICKS(SAMPLE_MS));
             }
-        }, "touch_mon", 2048, nullptr, 1, nullptr);
+        }, "touch_filter", 3072, nullptr, 5, nullptr);
     }
 
     void StartIrTask() {
@@ -307,7 +322,7 @@ public:
         InitializeButtons();
         InitializeTools();
         StartIrTask();
-        StartTouchMonitor();
+        StartTouchTask();
     }
 
     virtual Led* GetLed() override {
