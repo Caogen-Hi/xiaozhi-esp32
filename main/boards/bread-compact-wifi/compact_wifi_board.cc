@@ -32,10 +32,10 @@
 
 #define TAG "CompactWifiBoard"
 
-// 红外避障模块（左右各一个，遮挡=低电平）
+// 红外避障模块（左右各一个）：实测静息=低电平(0)，检测到遮挡=高电平(1)
 #define IR_LEFT_GPIO    GPIO_NUM_5
 #define IR_RIGHT_GPIO   GPIO_NUM_4
-#define IR_ACTIVE_LEVEL 0
+#define IR_ACTIVE_LEVEL 1
 
 // 全局桥接指针：application.cc 的回复文字/情绪回调、红外任务都通过它们调用
 static ServoController* g_servo = nullptr;
@@ -344,6 +344,15 @@ private:
                     last = 0;
                 }
 
+                if (!present && warmed_up) {
+                    // 听着听着人走了（红外保持无遮挡 8 秒）-> 关掉会话回待命，避免一直挂在"聆听中"
+                    if (absent_ms >= 8000 &&
+                        Application::GetInstance().GetDeviceState() == kDeviceStateListening) {
+                        ESP_LOGW(TAG, "IR 无人 8 秒 -> 退出聆听回待命");
+                        Application::GetInstance().ToggleChatState();
+                        absent_ms = 0;
+                    }
+                }
                 if (present && warmed_up) {
                     absent_ms = 0;
                     present_ms += 80;
