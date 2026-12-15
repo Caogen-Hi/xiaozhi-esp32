@@ -181,6 +181,7 @@ private:
                 EnterWifiConfigMode();
                 return;
             }
+            ESP_LOGW(TAG, "BTN_BOOT click -> ToggleChatState (gp0=%d)", gpio_get_level(BOOT_BUTTON_GPIO));
             app.ToggleChatState();
         });
         boot_button_.OnLongPress([this]() {
@@ -193,9 +194,11 @@ private:
             static TickType_t last_click = 0;
             TickType_t now = xTaskGetTickCount();
             if (last_click != 0 && (now - last_click) < pdMS_TO_TICKS(800)) {
+                ESP_LOGW(TAG, "BTN_TOUCH click suppressed by cooldown (gp2=%d)", gpio_get_level(TOUCH_BUTTON_GPIO));
                 return;
             }
             last_click = now;
+            ESP_LOGW(TAG, "BTN_TOUCH click -> ToggleChatState (gp2=%d)", gpio_get_level(TOUCH_BUTTON_GPIO));
             Application::GetInstance().ToggleChatState();
         });
 
@@ -233,6 +236,23 @@ private:
     // 物联网初始化，逐步迁移到 MCP 协议
     void InitializeTools() {
         static LampController lamp(LAMP_GPIO);
+    }
+
+    // 诊断用：每 50ms 采样一次触摸/BOOT 原始电平，只在变化时打日志
+    void StartTouchMonitor() {
+        xTaskCreate([](void*) {
+            int last2 = -1, last0 = -1;
+            while (true) {
+                int g2 = gpio_get_level(GPIO_NUM_2);
+                int g0 = gpio_get_level(GPIO_NUM_0);
+                if (g2 != last2 || g0 != last0) {
+                    ESP_LOGW("TouchMon", "raw gp2=%d gp0=%d", g2, g0);
+                    last2 = g2;
+                    last0 = g0;
+                }
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+        }, "touch_mon", 2048, nullptr, 1, nullptr);
     }
 
     void StartIrTask() {
@@ -287,6 +307,7 @@ public:
         InitializeButtons();
         InitializeTools();
         StartIrTask();
+        StartTouchMonitor();
     }
 
     virtual Led* GetLed() override {
