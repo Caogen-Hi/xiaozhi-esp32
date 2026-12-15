@@ -178,3 +178,5 @@ jobs:
 # trigger: diag build 2026-12-15 (touch/boot click logging)
 
 # trigger: touch filter build
+
+# trigger: mic diag build
