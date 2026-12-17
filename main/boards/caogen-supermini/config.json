@@ -1,0 +1,33 @@
+{
+    "type": "caogen-supermini",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "caogen-supermini",
+            "sdkconfig_append": [
+                "CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y",
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/4m.csv\"",
+                "CONFIG_SPIRAM=n",
+                "CONFIG_OLED_SH1106_128X64=y",
+                "CONFIG_WAKE_WORD_DISABLED=y",
+                "CONFIG_COMPILER_CXX_EXCEPTIONS=y",
+                "CONFIG_COMPILER_CXX_EXCEPTIONS_EMG_POOL_SIZE=1024",
+                "CONFIG_FREERTOS_USE_TRACE_FACILITY=y"
+            ]
+        },
+        {
+            "name": "caogen-supermini-audio-selftest",
+            "sdkconfig_append": [
+                "CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y",
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/4m.csv\"",
+                "CONFIG_SPIRAM=n",
+                "CONFIG_OLED_SH1106_128X64=y",
+                "CONFIG_WAKE_WORD_DISABLED=y",
+                "CONFIG_COMPILER_CXX_EXCEPTIONS=y",
+                "CONFIG_COMPILER_CXX_EXCEPTIONS_EMG_POOL_SIZE=1024",
+                "CONFIG_FREERTOS_USE_TRACE_FACILITY=y",
+                "CONFIG_CAOGEN_SUPERMINI_AUDIO_SELFTEST=y"
+            ]
+        }
+    ]
+}

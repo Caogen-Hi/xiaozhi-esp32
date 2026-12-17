@@ -1,0 +1,71 @@
+name: Build Caogen SuperMini Firmware
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - clean-supermini
+    paths:
+      - '.github/workflows/build-caogen-supermini.yml'
+      - '.github/scripts/publish_release.py'
+      - 'main/**'
+      - 'partitions/**'
+      - 'scripts/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build caogen-supermini
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          mkdir -p dist
+          python scripts/build.py caogen-supermini \
+            --name caogen-supermini \
+            --language zh-CN \
+            --wake-word disabled
+          cp build/merged-binary.bin dist/caogen-supermini-merged.bin
+          dd if=build/merged-binary.bin of=dist/caogen-supermini-app.bin \
+            bs=1 skip=$((0x10000)) count=$((0x2F0000)) status=none
+
+      - name: Build caogen-supermini-audio-selftest
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py caogen-supermini \
+            --name caogen-supermini-audio-selftest \
+            --language zh-CN \
+            --wake-word disabled
+          cp build/merged-binary.bin dist/caogen-supermini-audio-selftest-merged.bin
+          dd if=build/merged-binary.bin of=dist/caogen-supermini-audio-selftest-app.bin \
+            bs=1 skip=$((0x10000)) count=$((0x2F0000)) status=none
+
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: caogen-supermini-firmware
+          path: |
+            dist/*
+            sdkconfig
+          if-no-files-found: warn
+
+      - name: Publish firmware to Release
+        if: success()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/publish_release.py \
+            --tag caogen-supermini-latest \
+            --dir dist
