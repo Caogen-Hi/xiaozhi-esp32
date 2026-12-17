@@ -78,6 +78,11 @@ public:
     virtual AudioCodec* GetAudioCodec() = 0;
     virtual bool GetTemperature(float& esp32temp);
     virtual Display* GetDisplay();
+    // Optional protocol/application event hooks for board-level features.
+    // They can be called from a network or the main task; keep them non-blocking.
+    virtual void OnAssistantText(const std::string& text) { (void)text; }
+    virtual void OnUserText(const std::string& text) { (void)text; }
+    virtual void OnEmotion(const std::string& emotion) { (void)emotion; }
     virtual Camera* GetCamera();
     virtual NetworkInterface* GetNetwork() = 0;
     virtual void StartNetwork() = 0;
